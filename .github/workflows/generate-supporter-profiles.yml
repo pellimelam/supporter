@@ -1,0 +1,191 @@
+
+name: Generate Supporter Profiles
+
+on:
+  workflow_dispatch:
+
+  push:
+    paths:
+      - "supporters.json"
+      - "template.html"
+      - ".github/workflows/generate-supporter-profiles.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: generate-supporter-profiles
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: Generate Supporter Profiles
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate supporter profiles
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          import unicodedata
+          from pathlib import Path
+
+          root = Path.cwd()
+          json_file = root / "supporters.json"
+          template_file = root / "template.html"
+
+          if not json_file.exists():
+              raise SystemExit("ERROR: supporters.json not found.")
+
+          if not template_file.exists():
+              raise SystemExit("ERROR: template.html not found.")
+
+          data = json.loads(json_file.read_text(encoding="utf-8"))
+          template = template_file.read_text(encoding="utf-8")
+
+          supporters = data.get("supporters")
+
+          if not isinstance(supporters, list) or not supporters:
+              raise SystemExit("ERROR: supporters must be a non-empty array.")
+
+          required = [
+              "{{SUPPORTER_NAME}}",
+              "{{SUPPORTER_SLUG}}",
+              "{{SUPPORTER_INITIALS}}"
+          ]
+
+          for placeholder in required:
+              if placeholder not in template:
+                  raise SystemExit(
+                      f"ERROR: Missing template placeholder: {placeholder}"
+                  )
+
+          def slugify(name):
+              normalized = unicodedata.normalize("NFKD", name)
+              normalized = normalized.encode("ascii", "ignore").decode()
+              return re.sub(r"[^a-z0-9]", "", normalized.lower())
+
+          def initials(name):
+              words = name.split()
+              if len(words) == 1:
+                  return words[0][:2].upper()
+              return "".join(word[0] for word in words[:2]).upper()
+
+          def escape_html(value):
+              return (
+                  value.replace("&", "&amp;")
+                       .replace("<", "&lt;")
+                       .replace(">", "&gt;")
+                       .replace('"', "&quot;")
+                       .replace("'", "&#39;")
+              )
+
+          seen_names = set()
+          seen_slugs = set()
+          generated = 0
+
+          for supporter in supporters:
+              if not isinstance(supporter, str) or not supporter.strip():
+                  raise SystemExit("ERROR: Invalid supporter name.")
+
+              name = supporter.strip()
+              slug = slugify(name)
+
+              if not slug:
+                  raise SystemExit(f"ERROR: Cannot create slug for {name}")
+
+              if name.casefold() in seen_names:
+                  raise SystemExit(f"ERROR: Duplicate name: {name}")
+
+              if slug in seen_slugs:
+                  raise SystemExit(f"ERROR: Duplicate profile slug: {slug}")
+
+              seen_names.add(name.casefold())
+              seen_slugs.add(slug)
+
+              output_dir = root / slug
+
+              if output_dir.exists() and not output_dir.is_dir():
+                  raise SystemExit(
+                      f"ERROR: {output_dir} exists and is not a directory."
+                  )
+
+              output_dir.mkdir(parents=True, exist_ok=True)
+
+              html = template
+              html = html.replace(
+                  "{{SUPPORTER_NAME}}",
+                  escape_html(name)
+              )
+              html = html.replace(
+                  "{{SUPPORTER_SLUG}}",
+                  slug
+              )
+              html = html.replace(
+                  "{{SUPPORTER_INITIALS}}",
+                  escape_html(initials(name))
+              )
+
+              output_file = output_dir / "index.html"
+              output_file.write_text(html, encoding="utf-8")
+
+              generated += 1
+              print(f"Generated: {slug}/index.html")
+
+          print(f"\nSuccessfully generated {generated} profiles.")
+          PY
+
+      - name: Commit generated profiles
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A -- supporters.json template.html
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(
+              Path("supporters.json").read_text(encoding="utf-8")
+          )
+
+          for name in data["supporters"]:
+              import re
+              import unicodedata
+
+              normalized = unicodedata.normalize("NFKD", name)
+              slug = re.sub(
+                  r"[^a-z0-9]",
+                  "",
+                  normalized.encode("ascii", "ignore").decode().lower()
+              )
+
+              git_path = f"{slug}/index.html"
+              Path(git_path).exists() and print(git_path)
+          PY
+
+          while IFS= read -r file; do
+            git add -- "$file"
+          done < <(git ls-files --others --exclude-standard | grep '/index.html$' || true)
+
+          git add -u
+
+          if git diff --cached --quiet; then
+            echo "No profile changes to commit."
+          else
+            git commit -m "Generate VIDHWAAN supporter profiles"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+        shell: bash
